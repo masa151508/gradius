@@ -1,0 +1,842 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>G-STYLE VERTICAL SHMUP</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #111;
+            color: #fff;
+            font-family: 'Courier New', Courier, monospace;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+        }
+        h1 {
+            margin: 5px 0;
+            font-size: 24px;
+            color: #00ffff;
+            text-shadow: 0 0 10px #00ffff;
+        }
+        #game-container {
+            position: relative;
+            border: 4px solid #333;
+            box-shadow: 0 0 20px rgba(0, 255, 255, 0.2);
+        }
+        canvas {
+            display: block;
+            background-color: #000;
+        }
+        .instructions {
+            margin-top: 10px;
+            text-align: center;
+            font-size: 12px;
+            color: #aaa;
+            line-height: 1.5;
+        }
+        .keys {
+            color: #00ffff;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>VIC VIPER - VERTICAL S.</h1>
+    <div id="game-container">
+        <canvas id="gameCanvas" width="480" height="640"></canvas>
+    </div>
+    <div class="instructions">
+        【移動】<span class="keys">矢印キー</span> or <span class="keys">WASD</span> | 
+        【ショット】<span class="keys">Z</span> or <span class="keys">Space</span> | 
+        【パワーアップ選択】<span class="keys">X</span>
+    </div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// --- サウンドシステム (Web Audio API) ---
+const AudioContext = window.AudioContext || window.webkitAudioContext;
+let audioCtx = null;
+
+function initAudio() {
+    if (!audioCtx) {
+        audioCtx = new AudioContext();
+    }
+}
+
+function playSound(type) {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    const now = audioCtx.currentTime;
+
+    if (type === 'shoot') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(800, now);
+        osc.frequency.exponentialRampToValueAtTime(150, now + 0.1);
+        gain.gain.setValueAtTime(0.08, now);
+        gain.gain.linearRampToValueAtTime(0.01, now + 0.1);
+        osc.start(now);
+        osc.stop(now + 0.1);
+    } else if (type === 'laser') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(1200, now);
+        osc.frequency.exponentialRampToValueAtTime(300, now + 0.15);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.linearRampToValueAtTime(0.01, now + 0.15);
+        osc.start(now);
+        osc.stop(now + 0.15);
+    } else if (type === 'capsule') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(600, now);
+        osc.frequency.setValueAtTime(900, now + 0.05);
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.linearRampToValueAtTime(0.01, now + 0.15);
+        osc.start(now);
+        osc.stop(now + 0.15);
+    } else if (type === 'powerup') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(300, now);
+        osc.frequency.setValueAtTime(450, now + 0.08);
+        osc.frequency.setValueAtTime(675, now + 0.16);
+        gain.gain.setValueAtTime(0.15, now);
+        gain.gain.linearRampToValueAtTime(0.01, now + 0.25);
+        osc.start(now);
+        osc.stop(now + 0.25);
+    } else if (type === 'explosion') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(100, now);
+        osc.frequency.exponentialRampToValueAtTime(10, now + 0.4);
+        gain.gain.setValueAtTime(0.2, now);
+        gain.gain.linearRampToValueAtTime(0.01, now + 0.4);
+        osc.start(now);
+        osc.stop(now + 0.4);
+    } else if (type === 'shield_hit') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(1500, now);
+        osc.frequency.exponentialRampToValueAtTime(800, now + 0.1);
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.linearRampToValueAtTime(0.01, now + 0.1);
+        osc.start(now);
+        osc.stop(now + 0.1);
+    }
+}
+
+// --- ゲーム状態定義 ---
+let gameState = 'START'; // START, PLAYING, GAMEOVER
+let score = 0;
+let lives = 3;
+
+// キー状態
+const keys = {};
+let xKeyPressed = false;
+
+// プレイヤーステータス
+const player = {
+    x: 240,
+    y: 500,
+    width: 24,
+    height: 24,
+    baseSpeed: 3,
+    speedLevel: 0, // 0 to 3
+    hasMissile: false,
+    fireType: 'normal', // normal, double, laser
+    options: 0, // 0 to 2
+    shield: 0, // 0 to 3
+    invulnerable: 0, // 被弾後無敵フレーム
+    shootCooldown: 0,
+    history: [] // オプション追従用の座標履歴
+};
+
+// ゲージ状態
+let gaugeIndex = 0; // 0:なし, 1:SPEED, 2:MISSILE, 3:DOUBLE, 4:LASER, 5:OPTION, 6:SHIELD
+const GAUGE_LABELS = ['SPEED', 'MISSILE', 'DOUBLE', 'LASER', 'OPTION', 'SHIELD'];
+
+// エンティティリスト
+let stars = [];
+let playerBullets = [];
+let enemyBullets = [];
+let enemies = [];
+let capsules = [];
+let particles = [];
+
+// スパウンタイマー
+let spawnTimer = 0;
+
+// --- 初期化処理 ---
+function initStars() {
+    stars = [];
+    for (let i = 0; i < 50; i++) {
+        stars.push({
+            x: Math.random() * canvas.width,
+            y: Math.random() * 580,
+            speed: Math.random() * 3 + 1,
+            size: Math.random() * 2
+        });
+    }
+}
+
+function resetGame() {
+    score = 0;
+    lives = 3;
+    gaugeIndex = 0;
+    
+    player.x = 240;
+    player.y = 500;
+    player.speedLevel = 0;
+    player.hasMissile = false;
+    player.fireType = 'normal';
+    player.options = 0;
+    player.shield = 0;
+    player.invulnerable = 120; // 開始時無敵
+    player.history = [];
+    for(let i=0; i<100; i++) player.history.push({x: player.x, y: player.y});
+
+    playerBullets = [];
+    enemyBullets = [];
+    enemies = [];
+    capsules = [];
+    particles = [];
+    spawnTimer = 0;
+}
+
+// --- コントロール処理 ---
+window.addEventListener('keydown', e => {
+    // スクロールなどのデフォルト挙動を防止
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'x', 'X', 'z', 'Z'].includes(e.key)) {
+        e.preventDefault();
+    }
+    keys[e.key.toLowerCase()] = true;
+    initAudio();
+
+    if (gameState === 'START') {
+        gameState = 'PLAYING';
+        resetGame();
+    } else if (gameState === 'GAMEOVER') {
+        gameState = 'START';
+    }
+});
+
+window.addEventListener('keyup', e => {
+    keys[e.key.toLowerCase()] = false;
+});
+
+// --- パワーアップの発動 ---
+function activatePowerUp() {
+    if (gaugeIndex === 0) return;
+    playSound('powerup');
+    switch (gaugeIndex) {
+        case 1: // SPEED
+            if (player.speedLevel < 3) player.speedLevel++;
+            break;
+        case 2: // MISSILE
+            player.hasMissile = true;
+            break;
+        case 3: // DOUBLE
+            player.fireType = 'double';
+            break;
+        case 4: // LASER
+            player.fireType = 'laser';
+            break;
+        case 5: // OPTION
+            if (player.options < 2) player.options++;
+            break;
+        case 6: // SHIELD
+            player.shield = 3;
+            break;
+    }
+    gaugeIndex = 0; // 使用後はクリア
+}
+
+// --- エフェクト作成 ---
+function createExplosion(x, y, color = '#ff5500') {
+    playSound('explosion');
+    for (let i = 0; i < 15; i++) {
+        particles.push({
+            x: x,
+            y: y,
+            vx: (Math.random() - 0.5) * 6,
+            vy: (Math.random() - 0.5) * 6,
+            life: 30,
+            color: color,
+            size: Math.random() * 3 + 1
+        });
+    }
+}
+
+// --- メインアップデート処理 ---
+function update() {
+    if (gameState !== 'PLAYING') {
+        // 背景の星だけ動かす
+        stars.forEach(s => {
+            s.y += s.speed;
+            if (s.y > 580) s.y = 0;
+        });
+        return;
+    }
+
+    // 1. 自機移動
+    let dx = 0;
+    let dy = 0;
+    const currentSpeed = player.baseSpeed + player.speedLevel * 1.2;
+
+    if (keys['arrowleft'] || keys['a']) dx = -1;
+    if (keys['arrowright'] || keys['d']) dx = 1;
+    if (keys['arrowup'] || keys['w']) dy = -1;
+    if (keys['arrowdown'] || keys['s']) dy = 1;
+
+    // 斜め移動の速度補正
+    if (dx !== 0 && dy !== 0) {
+        dx *= 0.7071;
+        dy *= 0.7071;
+    }
+
+    player.x += dx * currentSpeed;
+    player.y += dy * currentSpeed;
+
+    // 画面境界制限 (プレイヤエリア: 0〜580)
+    if (player.x < 15) player.x = 15;
+    if (player.x > 465) player.x = 465;
+    if (player.y < 15) player.y = 15;
+    if (player.y > 565) player.y = 565;
+
+    // 軌跡の保存（オプション用）
+    player.history.unshift({ x: player.x, y: player.y });
+    if (player.history.length > 100) {
+        player.history.pop();
+    }
+
+    // 無敵タイマー減算
+    if (player.invulnerable > 0) player.invulnerable--;
+
+    // 2. パワーアップ選択キー受付
+    if (keys['x']) {
+        if (!xKeyPressed) {
+            activatePowerUp();
+            xKeyPressed = true;
+        }
+    } else {
+        xKeyPressed = false;
+    }
+
+    // 3. ショット発射
+    if (player.shootCooldown > 0) player.shootCooldown--;
+
+    if ((keys['z'] || keys[' ']) && player.shootCooldown === 0) {
+        firePlayerWeapons();
+    }
+
+    // 4. 背景の星の更新
+    stars.forEach(s => {
+        s.y += s.speed;
+        if (s.y > 580) {
+            s.y = 0;
+            s.x = Math.random() * canvas.width;
+        }
+    });
+
+    // 5. プレイヤー弾の更新
+    playerBullets.forEach(b => {
+        b.x += b.vx;
+        b.y += b.vy;
+        
+        // ミサイルの挙動（画面端を這うように進む）
+        if (b.type === 'missile') {
+            if (b.x <= 15) {
+                b.vx = 0;
+                b.vy = -6; // 左端を上昇
+            } else if (b.x >= 465) {
+                b.vx = 0;
+                b.vy = -6; // 右端を上昇
+            }
+        }
+    });
+    playerBullets = playerBullets.filter(b => b.y > -20 && b.y < 600 && b.x > -10 && b.x < 490 && b.active);
+
+    // 6. 敵のスポウンと更新
+    spawnTimer++;
+    if (spawnTimer > 40) {
+        spawnTimer = 0;
+        const isRed = Math.random() < 0.25; // 25%の確率で赤いカプセル持ちの敵
+        enemies.push({
+            x: Math.random() * 400 + 40,
+            y: -20,
+            type: isRed ? 'red' : 'normal',
+            hp: isRed ? 2 : 1,
+            phase: Math.random() * 100, // 正弦波用パス
+            shootTimer: Math.random() * 60
+        });
+    }
+
+    enemies.forEach(e => {
+        if (e.type === 'red') {
+            // うねうね動く
+            e.y += 2;
+            e.x += Math.sin(e.y / 30 + e.phase) * 3;
+        } else {
+            // 直進
+            e.y += 2.5;
+        }
+
+        // 敵の攻撃
+        e.shootTimer++;
+        if (e.shootTimer > 90) {
+            e.shootTimer = 0;
+            // 自機に向かって低速で撃つ
+            const angle = Math.atan2(player.y - e.y, player.x - e.x);
+            enemyBullets.push({
+                x: e.x,
+                y: e.y,
+                vx: Math.cos(angle) * 3,
+                vy: Math.sin(angle) * 3
+            });
+        }
+    });
+    enemies = enemies.filter(e => e.y < 600 && e.hp > 0);
+
+    // 7. 敵弾の更新
+    enemyBullets.forEach(eb => {
+        eb.x += eb.vx;
+        eb.y += eb.vy;
+    });
+    enemyBullets = enemyBullets.filter(eb => eb.y < 580 && eb.y > -10 && eb.x > -10 && eb.x < 490);
+
+    // 8. カプセルの更新
+    capsules.forEach(c => {
+        c.y += 1; // ゆっくり降下
+    });
+    capsules = capsules.filter(c => c.y < 580 && !c.collected);
+
+    // 9. パーティクルの更新
+    particles.forEach(p => {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life--;
+    });
+    particles = particles.filter(p => p.life > 0);
+
+    // 10. 当たり判定処理
+    checkCollisions();
+}
+
+// --- ショット発射処理（自機＋オプション） ---
+function firePlayerWeapons() {
+    player.shootCooldown = player.fireType === 'laser' ? 10 : 12;
+
+    // 自機から発射
+    fireSingle(player.x, player.y);
+
+    // オプションから発射
+    for (let i = 0; i < player.options; i++) {
+        const historyIndex = (i + 1) * 15;
+        const optPos = player.history[historyIndex] || player;
+        fireSingle(optPos.x, optPos.y);
+    }
+
+    if (player.fireType === 'laser') {
+        playSound('laser');
+    } else {
+        playSound('shoot');
+    }
+}
+
+// 弾生成ヘルパー
+function fireSingle(x, y) {
+    if (player.fireType === 'laser') {
+        playerBullets.push({
+            x: x,
+            y: y - 10,
+            vx: 0,
+            vy: -15,
+            width: 4,
+            height: 30,
+            type: 'laser',
+            damage: 2,
+            active: true
+        });
+    } else if (player.fireType === 'double') {
+        // 正面
+        playerBullets.push({
+            x: x - 4,
+            y: y - 10,
+            vx: 0,
+            vy: -10,
+            width: 6,
+            height: 6,
+            type: 'normal',
+            damage: 1,
+            active: true
+        });
+        // 斜め右上
+        playerBullets.push({
+            x: x + 4,
+            y: y - 10,
+            vx: 3,
+            vy: -9,
+            width: 6,
+            height: 6,
+            type: 'double',
+            damage: 1,
+            active: true
+        });
+    } else {
+        // 通常ショット
+        playerBullets.push({
+            x: x,
+            y: y - 10,
+            vx: 0,
+            vy: -10,
+            width: 6,
+            height: 6,
+            type: 'normal',
+            damage: 1,
+            active: true
+        });
+    }
+
+    // ミサイル装備時
+    if (player.hasMissile) {
+        playerBullets.push({
+            x: x,
+            y: y,
+            vx: -3,
+            vy: 2, // 前方に落とすように進める
+            width: 6,
+            height: 6,
+            type: 'missile',
+            damage: 1.5,
+            active: true
+        });
+        playerBullets.push({
+            x: x,
+            y: y,
+            vx: 3,
+            vy: 2,
+            width: 6,
+            height: 6,
+            type: 'missile',
+            damage: 1.5,
+            active: true
+        });
+    }
+}
+
+// --- 当たり判定 ---
+function checkCollisions() {
+    // A. プレイヤー弾 vs 敵
+    playerBullets.forEach(b => {
+        enemies.forEach(e => {
+            if (e.hp > 0 && b.active) {
+                const dist = Math.hypot(b.x - e.x, b.y - e.y);
+                if (dist < 18) {
+                    e.hp -= b.damage;
+                    if (b.type !== 'laser') b.active = false; // レーザーのみ貫通する
+
+                    if (e.hp <= 0) {
+                        createExplosion(e.x, e.y, e.type === 'red' ? '#ff3333' : '#00ffff');
+                        score += e.type === 'red' ? 300 : 100;
+                        
+                        // 赤い敵が死んだらカプセルを落とす
+                        if (e.type === 'red') {
+                            capsules.push({ x: e.x, y: e.y, collected: false });
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    // B. 自機 vs カプセル
+    capsules.forEach(c => {
+        const dist = Math.hypot(player.x - c.x, player.y - c.y);
+        if (dist < 20) {
+            c.collected = true;
+            playSound('capsule');
+            gaugeIndex = (gaugeIndex % 6) + 1; // 1〜6をループ
+        }
+    });
+
+    // C. 自機 vs 敵 / 敵弾 (プレイヤー被弾判定)
+    if (player.invulnerable <= 0) {
+        // 対敵弾
+        enemyBullets.forEach(eb => {
+            const dist = Math.hypot(player.x - eb.x, player.y - eb.y);
+            if (dist < 12) {
+                eb.y = 999; // 弾消滅
+                playerHit();
+            }
+        });
+
+        // 対敵本体
+        enemies.forEach(e => {
+            if (e.hp > 0) {
+                const dist = Math.hypot(player.x - e.x, player.y - e.y);
+                if (dist < 18) {
+                    e.hp = 0;
+                    createExplosion(e.x, e.y, '#ff5500');
+                    playerHit();
+                }
+            }
+        });
+    }
+}
+
+// 被弾時のペナルティ処理
+function playerHit() {
+    if (player.shield > 0) {
+        player.shield--;
+        player.invulnerable = 30; // 短い無敵
+        playSound('shield_hit');
+    } else {
+        // クラッシュ
+        createExplosion(player.x, player.y, '#ffffff');
+        lives--;
+        if (lives < 0) {
+            gameState = 'GAMEOVER';
+        } else {
+            // パワーアップがすべて剥奪される仕様（グラディウス準拠）
+            player.speedLevel = 0;
+            player.hasMissile = false;
+            player.fireType = 'normal';
+            player.options = 0;
+            player.invulnerable = 120; // 復活時無敵
+            gaugeIndex = 0;
+            // 自機位置を下にリセット
+            player.x = 240;
+            player.y = 500;
+        }
+    }
+}
+
+// --- 描画処理 ---
+function draw() {
+    // 画面全体クリア
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // 1. 星の描画
+    ctx.fillStyle = '#ffffff';
+    stars.forEach(s => {
+        ctx.fillStyle = `rgba(255, 255, 255, ${s.speed / 4})`;
+        ctx.fillRect(s.x, s.y, s.size, s.size);
+    });
+
+    // 2. カプセル描画
+    capsules.forEach(c => {
+        // 明滅エフェクト
+        const color = (Math.floor(Date.now() / 100) % 2 === 0) ? '#ff5500' : '#ffff00';
+        ctx.fillStyle = color;
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+    });
+
+    // 3. 敵の描画
+    enemies.forEach(e => {
+        ctx.fillStyle = e.type === 'red' ? '#ff3333' : '#55ff55';
+        ctx.beginPath();
+        // 逆三角形の攻撃機
+        ctx.moveTo(e.x, e.y + 12);
+        ctx.lineTo(e.x - 12, e.y - 8);
+        ctx.lineTo(e.x + 12, e.y - 8);
+        ctx.closePath();
+        ctx.fill();
+
+        // コックピット窓
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(e.x - 2, e.y - 2, 4, 4);
+    });
+
+    // 4. 敵弾の描画
+    ctx.fillStyle = '#ff33ff';
+    enemyBullets.forEach(eb => {
+        ctx.beginPath();
+        ctx.arc(eb.x, eb.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+    });
+
+    // 5. プレイヤー弾の描画
+    playerBullets.forEach(b => {
+        if (b.type === 'laser') {
+            ctx.fillStyle = '#00ffff';
+            ctx.shadowColor = '#00ffff';
+            ctx.shadowBlur = 8;
+            ctx.fillRect(b.x - b.width/2, b.y - b.height/2, b.width, b.height);
+            ctx.shadowBlur = 0; // シャドウリセット
+        } else if (b.type === 'missile') {
+            ctx.fillStyle = '#ffaa00';
+            ctx.fillRect(b.x - 3, b.y - 3, 6, 6);
+        } else {
+            ctx.fillStyle = '#ffff00';
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.width / 2, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    });
+
+    // 6. オプションの描画
+    for (let i = 0; i < player.options; i++) {
+        const historyIndex = (i + 1) * 15;
+        const optPos = player.history[historyIndex] || player;
+
+        ctx.fillStyle = 'rgba(255, 100, 0, 0.8)';
+        ctx.beginPath();
+        ctx.arc(optPos.x, optPos.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+        
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(optPos.x, optPos.y, 2, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // 7. 自機(ビックバイパー風)の描画
+    if (player.invulnerable === 0 || Math.floor(player.invulnerable / 4) % 2 === 0) {
+        // エンジン噴射の炎
+        if (keys['arrowup'] || keys['w'] || keys['arrowleft'] || keys['a'] || keys['arrowright'] || keys['d']) {
+            ctx.fillStyle = '#ffaa00';
+            ctx.beginPath();
+            ctx.moveTo(player.x - 4, player.y + 12);
+            ctx.lineTo(player.x, player.y + 22);
+            ctx.lineTo(player.x + 4, player.y + 12);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        // 機体
+        ctx.fillStyle = '#00ffff';
+        ctx.beginPath();
+        ctx.moveTo(player.x, player.y - 14); // 先端
+        ctx.lineTo(player.x - 12, player.y + 10); // 左ウィング
+        ctx.lineTo(player.x - 4, player.y + 6);
+        ctx.lineTo(player.x + 4, player.y + 6);
+        ctx.lineTo(player.x + 12, player.y + 10); // 右ウィング
+        ctx.closePath();
+        ctx.fill();
+
+        // コックピット
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(player.x, player.y - 8);
+        ctx.lineTo(player.x - 3, player.y + 2);
+        ctx.lineTo(player.x + 3, player.y + 2);
+        ctx.closePath();
+        ctx.fill();
+
+        // バリアシールドの描画
+        if (player.shield > 0) {
+            ctx.strokeStyle = `rgba(0, 255, 100, ${player.shield / 3})`;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, 20, 0, Math.PI * 2);
+            ctx.stroke();
+        }
+    }
+
+    // 8. 爆発パーティクル描画
+    particles.forEach(p => {
+        ctx.fillStyle = p.color;
+        ctx.fillRect(p.x, p.y, p.size, p.size);
+    });
+
+    // 9. UI・情報パネル
+    ctx.fillStyle = '#333';
+    ctx.fillRect(0, 580, canvas.width, 2); // 境界線
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '14px "Courier New", monospace';
+    ctx.fillText(`SCORE: ${score.toString().padStart(6, '0')}`, 15, 25);
+    ctx.fillText(`LIVES: ${'★'.repeat(Math.max(0, lives))}`, 350, 25);
+
+    // 10. パワーアップ選択ゲージ描画
+    const boxWidth = canvas.width / 6;
+    for (let i = 0; i < 6; i++) {
+        const x = i * boxWidth;
+        const y = 582;
+        const w = boxWidth - 4;
+        const h = 54;
+
+        // セレクトされているボックスは明るいオレンジ
+        if (gaugeIndex === i + 1) {
+            ctx.fillStyle = '#ff5500';
+            ctx.fillRect(x + 2, y + 2, w, h);
+            ctx.strokeStyle = '#ffffff';
+            ctx.strokeRect(x + 2, y + 2, w, h);
+            ctx.fillStyle = '#000000';
+        } else {
+            ctx.fillStyle = '#222';
+            ctx.fillRect(x + 2, y + 2, w, h);
+            ctx.strokeStyle = '#444';
+            ctx.strokeRect(x + 2, y + 2, w, h);
+            ctx.fillStyle = '#888888';
+        }
+
+        ctx.font = 'bold 9px "Courier New", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(GAUGE_LABELS[i], x + boxWidth / 2, y + 32);
+    }
+    ctx.textAlign = 'left'; // リセット
+
+    // --- ゲームオーバー・スタート画面のオーバーレイ ---
+    if (gameState === 'START') {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.fillRect(0, 0, canvas.width, 580);
+
+        ctx.fillStyle = '#00ffff';
+        ctx.font = 'bold 24px "Courier New", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('VIC VIPER', canvas.width/2, 220);
+        ctx.font = '14px "Courier New", monospace';
+        ctx.fillText('VERTICAL SHMUP', canvas.width/2, 250);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText('PRESS ANY KEY TO START', canvas.width/2, 340);
+        ctx.textAlign = 'left';
+    } else if (gameState === 'GAMEOVER') {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+        ctx.fillRect(0, 0, canvas.width, 580);
+
+        ctx.fillStyle = '#ff3333';
+        ctx.font = 'bold 28px "Courier New", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', canvas.width/2, 240);
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '14px "Courier New", monospace';
+        ctx.fillText(`FINAL SCORE: ${score}`, canvas.width/2, 290);
+        ctx.fillText('PRESS ANY KEY TO RESTART', canvas.width/2, 360);
+        ctx.textAlign = 'left';
+    }
+}
+
+// --- ゲームループ ---
+function gameLoop() {
+    update();
+    draw();
+    requestAnimationFrame(gameLoop);
+}
+
+// 開始
+initStars();
+gameLoop();
+</script>
+</body>
+</html>
